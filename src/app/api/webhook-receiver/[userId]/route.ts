@@ -428,10 +428,13 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ use
 
                 let sentWithButtons = false;
                 if (copyButtons.length > 0) {
+                    // Mesmo formato do send-group-message: só choices, sem campo "buttons"
+                    const choices = copyButtons.map((b) => `${b.label}|copy:${b.value}`);
                     const menuRes = await fetch('https://travelflow.uazapi.com/send/menu', {
                         method: 'POST',
                         headers: {
                             'Content-Type': 'application/json',
+                            'Accept': 'application/json',
                             'token': settings.webhookToken,
                             'apikey': settings.webhookToken,
                         },
@@ -439,15 +442,15 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ use
                             number: formattedPhoneNumber,
                             type: 'button',
                             text: formattedMessage,
-                            choices: copyButtons.map((b) => `${b.label}|copy:${b.value}`),
-                            buttons: copyButtons.map((b) => ({
-                                type: 'COPY',
-                                text: b.label,
-                                id: b.value,
-                            })),
+                            choices,
                         }),
                     });
-                    sentWithButtons = menuRes.ok;
+                    if (menuRes.ok) {
+                        sentWithButtons = true;
+                    } else {
+                        const menuErr = await menuRes.text().catch(() => '');
+                        console.warn(`[webhook-receiver] /send/menu retornou ${menuRes.status}: ${menuErr} → fallback texto`);
+                    }
                 }
 
                 if (!sentWithButtons) {

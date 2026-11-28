@@ -1,15 +1,15 @@
 /**
  * /api/send-delivery
  *
- * Rota dedicada para envio de mensagens de entrega de acesso com botões de cópia.
- * Usa o formato exato validado pela UAZAPI: /send/menu com choices "Label|copy:valor"
- * e buttons [{ type: 'COPY', text, id }].
- *
- * Se /send/menu falhar, faz fallback para /send/text automaticamente.
+ * Envio de mensagem de entrega de acesso com botões de cópia.
+ * Usa EXATAMENTE a mesma lógica comprovada do /api/send-group-message:
+ * - /send/menu com choices no formato "Label|copy:valor" (sem campo "buttons")
+ * - Fallback para /send/text se /send/menu retornar 4xx
  */
 import { NextResponse } from 'next/server';
 
 export const dynamic = 'force-dynamic';
+export const runtime = 'nodejs';
 
 function formatPhoneWith55(phone: string): string {
   if (!phone) return '';
@@ -21,26 +21,24 @@ function formatPhoneWith55(phone: string): string {
   return digits;
 }
 
+function cleanServerUrl(url?: string): string {
+  let cleaned = (url || '').trim();
+  if (!cleaned) cleaned = 'https://travelflow.uazapi.com';
+  if (!cleaned.startsWith('http://') && !cleaned.startsWith('https://')) {
+    cleaned = `https://${cleaned}`;
+  }
+  if (cleaned.endsWith('/')) cleaned = cleaned.slice(0, -1);
+  return cleaned;
+}
+
 interface CopyButton {
   label: string;
   value: string;
 }
 
-async function uazapiPost(url: string, token: string, payload: Record<string, unknown>) {
-  return fetch(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      token,
-      apikey: token,
-    },
-    body: JSON.stringify(payload),
-  });
-}
-
 export async function POST(request: Request) {
   try {
-    const body = await request.json();
+    const body = await request.json().catch(() => ({}));
     const {
       message,
       phoneNumber,
@@ -63,70 +61,135 @@ export async function POST(request: Request) {
     }
 
     const number = formatPhoneWith55(phoneNumber);
-    const BASE = 'https://travelflow.uazapi.com';
+    const baseUrl = cleanServerUrl('https://travelflow.uazapi.com');
+    const finalMessage = String(message).trim();
 
     const validButtons = Array.isArray(copyButtons)
       ? copyButtons.filter((b) => b?.label?.trim() && b?.value?.trim())
       : [];
 
-    // --- Tenta envio com botões de cópia via /send/menu ---
-    if (validButtons.length > 0) {
-      const menuPayload = {
-        number,
-        type: 'button',
-        text: message,
-        choices: validButtons.map((b) => `${b.label.trim()}|copy:${b.value.trim()}`),
-        buttons: validButtons.map((b) => ({
-          type: 'COPY',
-          text: b.label.trim(),
-          id: b.value.trim(),
-        })),
-      };
+    // Monta choices no formato exato do send-group-message: "Label|copy:valor"
+    const choices: string[] = validButtons.map(
+      (b) => `${b.label.trim()}|copy:${b.value.trim()}`
+    );
 
-      console.log(`[send-delivery] /send/menu → ${number} com ${validButtons.length} botão(ões)`);
+    const hasButtons = choices.length > 0;
+    let uazapiRes: Response;
 
-      let menuRes = await uazapiPost(`${BASE}/send/menu`, token, menuPayload);
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 20000);
 
-      // Tenta fallbackToken se auth falhar
-      if (!menuRes.ok && (menuRes.status === 401 || menuRes.status === 403) && fallbackToken && fallbackToken !== token) {
-        console.log(`[send-delivery] Auth falhou, tentando fallbackToken em /send/menu`);
-        menuRes = await uazapiPost(`${BASE}/send/menu`, fallbackToken, menuPayload);
+    try {
+      if (hasButtons) {
+        // Mesmo payload do send-group-message: só choices, sem campo "buttons"
+        const menuPayload = {
+          number,
+          type: 'button',
+          text: finalMessage,
+          choices,
+        };
+
+        console.log(`[send-delivery] /send/menu → ${number} choices=${JSON.stringify(choices)}`);
+
+        uazapiRes = await fetch(`${baseUrl}/send/menu`, {
+          method: 'POST',
+          headers: {
+            token,
+            apikey: token,
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify(menuPayload),
+          signal: controller.signal,
+        });
+
+        // Se token principal falhou com 4xx de auth, tenta fallbackToken
+        if (!uazapiRes.ok && (uazapiRes.status === 401 || uazapiRes.status === 403) && fallbackToken && fallbackToken !== token) {
+          console.log(`[send-delivery] Auth falhou, tentando fallbackToken em /send/menu`);
+          uazapiRes = await fetch(`${baseUrl}/send/menu`, {
+            method: 'POST',
+            headers: {
+              token: fallbackToken,
+              apikey: fallbackToken,
+              'Content-Type': 'application/json',
+              Accept: 'application/json',
+            },
+            body: JSON.stringify(menuPayload),
+            signal: controller.signal,
+          });
+        }
+
+        // Se /send/menu falhou com 4xx (não suportado), fallback para texto simples
+        if (!uazapiRes.ok && uazapiRes.status >= 400 && uazapiRes.status < 500) {
+          const menuErr = await uazapiRes.text().catch(() => '');
+          console.warn(`[send-delivery] /send/menu retornou ${uazapiRes.status}: ${menuErr} → fallback /send/text`);
+
+          const activeToken = (uazapiRes.status === 401 || uazapiRes.status === 403) && fallbackToken ? fallbackToken : token;
+          uazapiRes = await fetch(`${baseUrl}/send/text`, {
+            method: 'POST',
+            headers: {
+              token: activeToken,
+              apikey: activeToken,
+              'Content-Type': 'application/json',
+              Accept: 'application/json',
+            },
+            body: JSON.stringify({ number, text: finalMessage }),
+            signal: controller.signal,
+          });
+        }
+      } else {
+        // Sem botões: texto simples direto
+        console.log(`[send-delivery] /send/text → ${number} (sem botões)`);
+        const activeToken = token;
+        uazapiRes = await fetch(`${baseUrl}/send/text`, {
+          method: 'POST',
+          headers: {
+            token: activeToken,
+            apikey: activeToken,
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify({ number, text: finalMessage }),
+          signal: controller.signal,
+        });
+
+        if (!uazapiRes.ok && (uazapiRes.status === 401 || uazapiRes.status === 403) && fallbackToken && fallbackToken !== token) {
+          uazapiRes = await fetch(`${baseUrl}/send/text`, {
+            method: 'POST',
+            headers: {
+              token: fallbackToken,
+              apikey: fallbackToken,
+              'Content-Type': 'application/json',
+              Accept: 'application/json',
+            },
+            body: JSON.stringify({ number, text: finalMessage }),
+            signal: controller.signal,
+          });
+        }
       }
-
-      if (menuRes.ok) {
-        console.log(`[send-delivery] /send/menu OK ✅`);
-        return NextResponse.json({ success: true, endpoint: '/send/menu', buttons: validButtons.length });
-      }
-
-      const menuErr = await menuRes.text().catch(() => '');
-      console.warn(`[send-delivery] /send/menu falhou (${menuRes.status}): ${menuErr} → fallback /send/text`);
+    } finally {
+      clearTimeout(timeoutId);
     }
 
-    // --- Fallback: texto simples via /send/text ---
-    const textPayload = { number, text: message };
-    let textRes = await uazapiPost(`${BASE}/send/text`, token, textPayload);
+    const resText = await uazapiRes.text().catch(() => '');
+    let responseData: any = {};
+    try { responseData = JSON.parse(resText); } catch { responseData = { message: resText }; }
 
-    if (!textRes.ok && (textRes.status === 401 || textRes.status === 403) && fallbackToken && fallbackToken !== token) {
-      console.log(`[send-delivery] Auth falhou em /send/text, tentando fallbackToken`);
-      textRes = await uazapiPost(`${BASE}/send/text`, fallbackToken, textPayload);
-    }
-
-    if (!textRes.ok) {
-      const errTxt = await textRes.text().catch(() => '');
-      console.error(`[send-delivery] /send/text falhou (${textRes.status}): ${errTxt}`);
+    if (!uazapiRes.ok) {
+      console.error(`[send-delivery] UAZAPI falhou ${uazapiRes.status}: ${resText}`);
       return NextResponse.json(
-        { success: false, error: `UAZAPI retornou ${textRes.status}`, details: errTxt },
-        { status: textRes.status }
+        { success: false, error: responseData?.error || responseData?.message || `UAZAPI ${uazapiRes.status}`, details: responseData },
+        { status: uazapiRes.status }
       );
     }
 
-    console.log(`[send-delivery] /send/text OK ✅`);
-    return NextResponse.json({ success: true, endpoint: '/send/text', buttons: 0 });
+    console.log(`[send-delivery] ✅ OK status=${uazapiRes.status} buttons=${choices.length}`);
+    return NextResponse.json({ success: true, buttons: choices.length, data: responseData });
 
-  } catch (err: any) {
-    console.error('[send-delivery] Erro interno:', err?.message || err);
+  } catch (error: any) {
+    console.error('[send-delivery] Erro interno:', error?.message || error);
     return NextResponse.json(
-      { success: false, error: 'Erro interno', details: err?.message },
+      { success: false, error: error?.message || 'Erro interno' },
       { status: 500 }
     );
   }
