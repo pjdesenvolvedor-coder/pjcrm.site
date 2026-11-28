@@ -56,7 +56,8 @@ export async function POST(request: Request) {
 
     if (validButtons.length > 0) {
       endpointUsed = menuUrl;
-      const menuPayload = {
+      // Formato exato validado pela UAZAPI: choices como "Label|copy:valor" + buttons com type COPY
+      const menuPayload: Record<string, any> = {
         number: formattedPhoneNumber,
         type: 'button',
         text: message,
@@ -68,18 +69,31 @@ export async function POST(request: Request) {
         })),
       };
 
+      console.log(`[send-message] Tentando /send/menu com ${validButtons.length} botão(ões) para ${formattedPhoneNumber}`);
       apiResponse = await postUazapi(menuUrl, token, menuPayload);
 
-      if (!apiResponse.ok && (apiResponse.status === 401 || apiResponse.status === 403) && body.fallbackToken && body.fallbackToken !== token) {
-        console.log(`[send-message] Token principal retornou ${apiResponse.status} no /send/menu. Tentando fallbackToken...`);
-        actualTokenUsed = body.fallbackToken;
-        apiResponse = await postUazapi(menuUrl, body.fallbackToken, menuPayload);
-      }
+      if (apiResponse.ok) {
+        console.log(`[send-message] /send/menu OK (${apiResponse.status})`);
+      } else {
+        const menuErrText = await apiResponse.text().catch(() => '');
+        console.warn(`[send-message] /send/menu falhou (${apiResponse.status}): ${menuErrText}`);
 
-      if (!apiResponse.ok) {
-        const menuErr = await apiResponse.text().catch(() => '');
-        console.warn(`[send-message] /send/menu falhou (${apiResponse.status}): ${menuErr}. Fazendo fallback para /send/text...`);
-        apiResponse = null;
+        // Tenta fallbackToken antes de desistir dos botões
+        if ((apiResponse.status === 401 || apiResponse.status === 403) && body.fallbackToken && body.fallbackToken !== token) {
+          console.log(`[send-message] Tentando fallbackToken no /send/menu...`);
+          actualTokenUsed = body.fallbackToken;
+          apiResponse = await postUazapi(menuUrl, body.fallbackToken, menuPayload);
+          if (apiResponse.ok) {
+            console.log(`[send-message] /send/menu OK com fallbackToken`);
+          }
+        }
+
+        if (!apiResponse.ok) {
+          const menuErrText2 = await apiResponse.text().catch(() => '');
+          console.warn(`[send-message] /send/menu definitivamente falhou (${apiResponse.status}): ${menuErrText2}. Fallback para /send/text.`);
+          apiResponse = null;
+          actualTokenUsed = token;
+        }
       }
     }
 

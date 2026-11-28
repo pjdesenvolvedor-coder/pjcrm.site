@@ -4,21 +4,20 @@ export interface CopyButtonItem {
 }
 
 /**
- * Monta os botões de cópia rápida ("Copiar E-mail" e, condicionalmente, "Copiar Senha")
- * para mensagens de entrega de acesso no CRM.
+ * Monta os botões de cópia rápida para mensagens de entrega de acesso no CRM.
  *
  * Regras:
- * - "Copiar E-mail": incluído sempre que houver um e-mail válido.
- * - "Copiar Senha": incluído somente quando o método não for 'link', a senha não for
- *   vazia/'NA'/'N/A', o template usar a variável {senha}/{password} e o texto não
- *   indicar "acesso via código".
+ * - "Copiar E-mail": incluído quando houver e-mail válido (não vazio, não N/A).
+ * - "Copiar Senha": incluído quando não for 'link', a senha for válida e não
+ *   for marcada como "ACESSO VIA CODIGO" (caso Netflix/sem senha).
+ * - Se nenhum botão for gerado (ex: Netflix sem e-mail cadastrado),
+ *   retorna array vazio → mensagem enviada como texto simples (correto).
  */
 export function buildDeliveryCopyButtons({
   email,
   password,
-  template,
-  formattedMessage,
   deliveryMethod,
+  formattedMessage,
 }: {
   email?: string | string[] | null;
   password?: string | null;
@@ -32,31 +31,27 @@ export function buildDeliveryCopyButtons({
 
   const buttons: CopyButtonItem[] = [];
 
-  if (rawEmail && rawEmail.toUpperCase() !== 'N/A' && rawEmail.toUpperCase() !== 'NA') {
+  const INVALID_VALUES = ['', 'n/a', 'na', 'N/A', 'NA', 'null', 'undefined'];
+  const isInvalid = (v: string) => INVALID_VALUES.includes(v.trim().toLowerCase()) || v.trim() === '';
+
+  // Botão de e-mail: só adiciona se houver e-mail real
+  if (rawEmail && !isInvalid(rawEmail)) {
     buttons.push({
       label: 'Copiar E-mail',
       value: rawEmail,
     });
   }
 
+  // Botão de senha: não adiciona se for método link, se senha for inválida,
+  // ou se a mensagem formatada indicar "acesso via código" (caso Netflix)
   const cleanPass = (password || '').trim();
-  const hasValidPassword =
-    cleanPass.length > 0 &&
-    cleanPass.toUpperCase() !== 'NA' &&
-    cleanPass.toUpperCase() !== 'N/A';
-
-  const tmpl = template || '';
-  const msg = formattedMessage || '';
-  const templateHasPasswordVar = /\{(senha|password)\}/i.test(tmpl);
-  const hasAccessViaCode =
-    /acesso\s+via\s+c[oó]digo/i.test(tmpl) ||
-    /acesso\s+via\s+c[oó]digo/i.test(msg);
+  const hasValidPassword = cleanPass.length > 0 && !isInvalid(cleanPass);
+  const isAccessViaCode = /acesso\s+via\s+c[oó]digo/i.test(formattedMessage || '');
 
   if (
     deliveryMethod !== 'link' &&
     hasValidPassword &&
-    templateHasPasswordVar &&
-    !hasAccessViaCode
+    !isAccessViaCode
   ) {
     buttons.push({
       label: 'Copiar Senha',

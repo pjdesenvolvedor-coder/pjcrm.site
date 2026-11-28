@@ -524,7 +524,7 @@ function ClientForm({ initialData, onFinished }: { initialData?: Partial<Client>
                 });
 
                 try {
-                    await fetch('/api/send-message', {
+                    const deliveryRes = await fetch('/api/send-delivery', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({
@@ -534,7 +534,8 @@ function ClientForm({ initialData, onFinished }: { initialData?: Partial<Client>
                             copyButtons,
                         }),
                     });
-                    console.log('Mensagem de entrega do produto enviada com sucesso');
+                    const deliveryData = await deliveryRes.json().catch(() => ({}));
+                    console.log('Mensagem de entrega enviada:', deliveryData);
                 } catch (err) {
                     console.error('Erro ao enviar mensagem de entrega:', err);
                 }
