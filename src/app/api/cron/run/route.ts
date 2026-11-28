@@ -784,6 +784,19 @@ export async function GET(request: Request) {
             const getGroupSig = (jid: string, message: string): string =>
                 `${(jid || '').trim().toLowerCase()}::${(message || '').trim().toLowerCase().replace(/\s+/g, ' ').slice(0, 300)}`;
 
+            const getScheduledTargetGroups = (msg: ScheduledMessage): { jid: string; name?: string | null }[] => {
+                if (Array.isArray(msg.groups) && msg.groups.length > 0) {
+                    return msg.groups.filter(g => g?.jid?.trim()).map(g => ({ jid: g.jid.trim(), name: g.name || null }));
+                }
+                const rawJid = (msg.jid || '').trim();
+                if (!rawJid) return [];
+                const parts = rawJid.split(/[\n,;]+/).map(s => s.trim()).filter(Boolean);
+                if (parts.length > 1) {
+                    return parts.map(j => ({ jid: j, name: null }));
+                }
+                return [{ jid: rawJid, name: msg.groupName || null }];
+            };
+
             // Auto-recuperar agendamentos que ficaram travados em 'Sending' por mais de 10 minutos desde o claimedAt
             for (const msg of scheduled) {
                 if (msg.status === 'Sending') {
@@ -807,7 +820,9 @@ export async function GET(request: Request) {
             for (const msg of scheduled) {
                 const lastSentMs = msg.lastSentAt ? getTimestampMs(msg.lastSentAt) || 0 : 0;
                 if (lastSentMs > 0 && (now.getTime() - lastSentMs) < 90000) {
-                    recentlySentGroupSigs.add(getGroupSig(msg.jid, msg.message));
+                    for (const grp of getScheduledTargetGroups(msg)) {
+                        recentlySentGroupSigs.add(getGroupSig(grp.jid, msg.message));
+                    }
                 }
             }
 
@@ -821,11 +836,15 @@ export async function GET(request: Request) {
 
             for (const msg of dueMessages) {
                 const messageDocRef = doc(db, 'users', userId, 'scheduled_messages', msg.id);
-                const sig = getGroupSig(msg.jid, msg.message);
+                const targetGroups = getScheduledTargetGroups(msg);
+                const unsentGroups = targetGroups.filter(grp => {
+                    const sig = getGroupSig(grp.jid, msg.message);
+                    return !sentGroupSigsInThisRun.has(sig) && !recentlySentGroupSigs.has(sig);
+                });
 
-                // Trava anti-duplicidade por grupo: se este mesmo grupo já recebeu a mesma mensagem neste lote ou nos últimos 90s,
-                // marca o documento duplicado como concluído sem enviar novamente no grupo!
-                if (sentGroupSigsInThisRun.has(sig) || recentlySentGroupSigs.has(sig)) {
+                // Trava anti-duplicidade por grupo: se todos os grupos já receberam a mesma mensagem neste lote ou nos últimos 90s,
+                // marca o documento duplicado como concluído sem enviar novamente!
+                if (unsentGroups.length === 0) {
                     try {
                         const mSnap = await getDoc(messageDocRef);
                         if (mSnap.exists()) {
@@ -885,56 +904,59 @@ export async function GET(request: Request) {
                 } catch (e) {}
 
                 if (processed) {
-                    sentGroupSigsInThisRun.add(sig);
-                    try {
-                        const msgToken = msg.useBillingZap && settings.useSeparateBillingZap && settings.billingWebhookToken
-                            ? settings.billingWebhookToken : settings.webhookToken;
-                        const response = await fetch(`${originUrl}/api/send-group-message`, {
-                            method: 'POST', headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ jid: msg.jid, message: msg.message, imageUrl: msg.imageUrl, token: msgToken, buttons: msg.buttons, supportNumber: msg.supportNumber, siteLink: msg.siteLink }),
-                        });
-                        if (response.ok) {
-                            const baseDate = msg.sendAt?.toDate ? msg.sendAt.toDate() : now;
-                            if (msg.repeatDaily) {
-                                await updateDoc(messageDocRef, {
-                                    sendAt: Timestamp.fromDate(getNextFutureDailyDate(baseDate, now)),
-                                    status: 'Scheduled',
-                                    claimedAt: null,
-                                    lastSentAt: Timestamp.now(),
-                                    lastSentDateKey: todayDateBrasilia,
-                                    retryCount: 0,
-                                    errorReason: null,
-                                });
-                            } else {
-                                await updateDoc(messageDocRef, {
-                                    status: 'Sent',
-                                    claimedAt: null,
-                                    lastSentAt: Timestamp.now(),
-                                    lastSentDateKey: todayDateBrasilia,
-                                    errorReason: null,
-                                });
+                    const msgToken = msg.useBillingZap && settings.useSeparateBillingZap && settings.billingWebhookToken
+                        ? settings.billingWebhookToken : settings.webhookToken;
+                    const errors: string[] = [];
+
+                    for (const grp of unsentGroups) {
+                        const grpSig = getGroupSig(grp.jid, msg.message);
+                        sentGroupSigsInThisRun.add(grpSig);
+                        try {
+                            const response = await fetch(`${originUrl}/api/send-group-message`, {
+                                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ jid: grp.jid, message: msg.message, imageUrl: msg.imageUrl, token: msgToken, buttons: msg.buttons, supportNumber: msg.supportNumber, siteLink: msg.siteLink }),
+                            });
+                            if (!response.ok) {
+                                sentGroupSigsInThisRun.delete(grpSig);
+                                let errorMsg = 'Erro desconhecido';
+                                try { const e = await response.json(); errorMsg = e.error || e.details || response.statusText || `Status ${response.status}`; } catch { try { errorMsg = await response.text() || `Status ${response.status}`; } catch {} }
+                                errors.push(`${grp.name || grp.jid}: ${errorMsg}`);
                             }
-                        } else {
-                            sentGroupSigsInThisRun.delete(sig);
-                            let errorMsg = 'Erro desconhecido';
-                            try { const e = await response.json(); errorMsg = e.error || e.details || response.statusText || `Status ${response.status}`; } catch { try { errorMsg = await response.text() || `Status ${response.status}`; } catch {} }
-                            const retries = msg.retryCount || 0;
-                            const baseDate = msg.sendAt?.toDate ? msg.sendAt.toDate() : now;
-                            if (retries < 1) {
-                                await updateDoc(messageDocRef, { status: 'Scheduled', claimedAt: null, sendAt: Timestamp.fromDate(getNextFutureDailyDate(baseDate, now)), retryCount: retries + 1, errorReason: errorMsg });
-                            } else {
-                                await updateDoc(messageDocRef, { status: 'Error', claimedAt: null, errorReason: errorMsg });
-                            }
+                        } catch (fetchErr: any) {
+                            sentGroupSigsInThisRun.delete(grpSig);
+                            console.error('Scheduled message dispatch failed:', fetchErr);
+                            errors.push(`${grp.name || grp.jid}: ${fetchErr.message}`);
                         }
-                    } catch (fetchErr: any) {
-                        sentGroupSigsInThisRun.delete(sig);
-                        console.error('Scheduled message dispatch failed:', fetchErr);
-                        const retries = msg.retryCount || 0;
-                        const baseDate = msg.sendAt?.toDate ? msg.sendAt.toDate() : now;
-                        if (retries < 1) {
-                            await updateDoc(messageDocRef, { status: 'Scheduled', claimedAt: null, sendAt: Timestamp.fromDate(getNextFutureDailyDate(baseDate, now)), retryCount: retries + 1, errorReason: fetchErr.message });
+                    }
+
+                    const baseDate = msg.sendAt?.toDate ? msg.sendAt.toDate() : now;
+                    if (errors.length === 0) {
+                        if (msg.repeatDaily) {
+                            await updateDoc(messageDocRef, {
+                                sendAt: Timestamp.fromDate(getNextFutureDailyDate(baseDate, now)),
+                                status: 'Scheduled',
+                                claimedAt: null,
+                                lastSentAt: Timestamp.now(),
+                                lastSentDateKey: todayDateBrasilia,
+                                retryCount: 0,
+                                errorReason: null,
+                            });
                         } else {
-                            await updateDoc(messageDocRef, { status: 'Error', claimedAt: null, errorReason: fetchErr.message });
+                            await updateDoc(messageDocRef, {
+                                status: 'Sent',
+                                claimedAt: null,
+                                lastSentAt: Timestamp.now(),
+                                lastSentDateKey: todayDateBrasilia,
+                                errorReason: null,
+                            });
+                        }
+                    } else {
+                        const combinedError = errors.join(' | ');
+                        const retries = msg.retryCount || 0;
+                        if (retries < 1) {
+                            await updateDoc(messageDocRef, { status: 'Scheduled', claimedAt: null, sendAt: Timestamp.fromDate(getNextFutureDailyDate(baseDate, now)), retryCount: retries + 1, errorReason: combinedError });
+                        } else {
+                            await updateDoc(messageDocRef, { status: 'Error', claimedAt: null, errorReason: combinedError });
                         }
                     }
                 }

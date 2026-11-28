@@ -24,6 +24,19 @@ function getGroupMessageSignature(jid: string, message: string): string {
     return `${(jid || '').trim().toLowerCase()}::${(message || '').trim().toLowerCase().replace(/\s+/g, ' ').slice(0, 300)}`;
 }
 
+function getScheduledTargetGroups(msg: ScheduledMessage): { jid: string; name?: string | null }[] {
+    if (Array.isArray(msg.groups) && msg.groups.length > 0) {
+        return msg.groups.filter(g => g?.jid?.trim()).map(g => ({ jid: g.jid.trim(), name: g.name || null }));
+    }
+    const rawJid = (msg.jid || '').trim();
+    if (!rawJid) return [];
+    const parts = rawJid.split(/[\n,;]+/).map(s => s.trim()).filter(Boolean);
+    if (parts.length > 1) {
+        return parts.map(j => ({ jid: j, name: null }));
+    }
+    return [{ jid: rawJid, name: msg.groupName || null }];
+}
+
 export function ScheduledMessageHandler() {
     const { firestore, user, effectiveUserId } = useFirebase();
     const targetUserId = effectiveUserId || user?.uid || '';
@@ -122,12 +135,16 @@ export function ScheduledMessageHandler() {
 
                     const messageDocRef = doc(firestore, 'users', targetUserId, 'scheduled_messages', msg.id);
                     const logRef = collection(firestore, 'users', targetUserId, 'logs');
-                    const sig = getGroupMessageSignature(msg.jid, msg.message);
+                    const targetGroups = getScheduledTargetGroups(msg);
+                    const unsentGroups = targetGroups.filter(grp => {
+                        const sig = getGroupMessageSignature(grp.jid, msg.message);
+                        const lastGroupSendMs = recentGroupSentMapRef.current.get(sig) || 0;
+                        return !sentSignaturesInBatch.has(sig) && (Date.now() - lastGroupSendMs) >= 90000;
+                    });
 
                     // Trava por grupo no mesmo lote ou nos últimos 90s:
-                    // Se já enviamos a mesma mensagem para este mesmo grupo, marca a duplicata como 'Sent' sem reenviar!
-                    const lastGroupSendMs = recentGroupSentMapRef.current.get(sig) || 0;
-                    if (sentSignaturesInBatch.has(sig) || (Date.now() - lastGroupSendMs) < 90000) {
+                    // Se todos os grupos deste agendamento já receberam a mesma mensagem, marca como concluído sem reenviar!
+                    if (unsentGroups.length === 0) {
                         console.warn(`[ScheduledMessageHandler] Agendamento duplicado detectado para o mesmo grupo (${msg.jid}). Marcando como concluído sem reenviar.`);
                         try {
                             if (msg.repeatDaily) {
@@ -203,64 +220,79 @@ export function ScheduledMessageHandler() {
                             continue;
                         }
 
-                        // Reserva a assinatura do grupo imediatamente antes do envio
-                        sentSignaturesInBatch.add(sig);
-                        recentGroupSentMapRef.current.set(sig, Date.now());
-
-                        addDocumentNonBlocking(logRef, {
-                            userId: targetUserId,
-                            type: 'Grupo',
-                            clientName: msg.groupName || 'Grupo WhatsApp',
-                            target: msg.jid,
-                            status: 'Enviando',
-                            delayApplied: currentDelay / 1000,
-                            timestamp: serverTimestamp(),
-                        });
-
                         const latestSettings = settingsRefLatest.current;
                         const msgToken = (msg.useBillingZap && latestSettings?.useSeparateBillingZap && latestSettings?.billingWebhookToken)
                             ? latestSettings.billingWebhookToken
                             : (latestSettings?.webhookToken || latestSettings?.billingWebhookToken || '');
 
-                        const response = await fetch('/api/send-group-message', {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({
-                                jid: msg.jid,
-                                message: msg.message,
-                                imageUrl: msg.imageUrl,
-                                token: msgToken,
-                                buttons: msg.buttons,
-                                supportNumber: msg.supportNumber,
-                                siteLink: msg.siteLink,
-                            }),
-                        });
+                        const errors: string[] = [];
 
-                        if (!response.ok) {
-                            sentSignaturesInBatch.delete(sig);
-                            recentGroupSentMapRef.current.delete(sig);
-                            await updateDoc(messageDocRef, { status: 'Error', claimedAt: null }).catch(() => {});
+                        for (let gIdx = 0; gIdx < unsentGroups.length; gIdx++) {
+                            const grp = unsentGroups[gIdx];
+                            const grpSig = getGroupMessageSignature(grp.jid, msg.message);
+
+                            // Reserva a assinatura do grupo imediatamente antes do envio
+                            sentSignaturesInBatch.add(grpSig);
+                            recentGroupSentMapRef.current.set(grpSig, Date.now());
+
                             addDocumentNonBlocking(logRef, {
                                 userId: targetUserId,
                                 type: 'Grupo',
-                                clientName: msg.groupName || 'Grupo WhatsApp',
-                                target: msg.jid,
-                                status: 'Erro',
+                                clientName: grp.name || 'Grupo WhatsApp',
+                                target: grp.jid,
+                                status: 'Enviando',
                                 delayApplied: currentDelay / 1000,
                                 timestamp: serverTimestamp(),
                             });
-                            throw new Error(`Falha no envio para o grupo ${msg.jid}`);
+
+                            const response = await fetch('/api/send-group-message', {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({
+                                    jid: grp.jid,
+                                    message: msg.message,
+                                    imageUrl: msg.imageUrl,
+                                    token: msgToken,
+                                    buttons: msg.buttons,
+                                    supportNumber: msg.supportNumber,
+                                    siteLink: msg.siteLink,
+                                }),
+                            });
+
+                            if (!response.ok) {
+                                sentSignaturesInBatch.delete(grpSig);
+                                recentGroupSentMapRef.current.delete(grpSig);
+                                addDocumentNonBlocking(logRef, {
+                                    userId: targetUserId,
+                                    type: 'Grupo',
+                                    clientName: grp.name || 'Grupo WhatsApp',
+                                    target: grp.jid,
+                                    status: 'Erro',
+                                    delayApplied: currentDelay / 1000,
+                                    timestamp: serverTimestamp(),
+                                });
+                                errors.push(`Falha no envio para o grupo ${grp.name || grp.jid}`);
+                            } else {
+                                addDocumentNonBlocking(logRef, {
+                                    userId: targetUserId,
+                                    type: 'Grupo',
+                                    clientName: grp.name || 'Grupo WhatsApp',
+                                    target: grp.jid,
+                                    status: 'Enviado',
+                                    delayApplied: currentDelay / 1000,
+                                    timestamp: serverTimestamp(),
+                                });
+                            }
+
+                            if (gIdx < unsentGroups.length - 1) {
+                                await sleep(2000);
+                            }
                         }
 
-                        addDocumentNonBlocking(logRef, {
-                            userId: targetUserId,
-                            type: 'Grupo',
-                            clientName: msg.groupName || 'Grupo WhatsApp',
-                            target: msg.jid,
-                            status: 'Enviado',
-                            delayApplied: currentDelay / 1000,
-                            timestamp: serverTimestamp(),
-                        });
+                        if (errors.length > 0) {
+                            await updateDoc(messageDocRef, { status: 'Error', claimedAt: null, errorReason: errors.join(' | ') }).catch(() => {});
+                            throw new Error(errors.join(' | '));
+                        }
 
                         if (msg.repeatDaily) {
                             const nextSendAt = getNextFutureDailyDate(msg.sendAt.toDate(), new Date());
@@ -283,7 +315,9 @@ export function ScheduledMessageHandler() {
                             });
                             toast({
                                 title: "Grupo Processado",
-                                description: `Mensagem enviada com sucesso para ${msg.groupName || msg.jid}.`,
+                                description: unsentGroups.length > 1
+                                    ? `Mensagem enviada com sucesso para ${unsentGroups.length} grupos.`
+                                    : `Mensagem enviada com sucesso para ${unsentGroups[0]?.name || msg.groupName || msg.jid}.`,
                             });
                         }
 

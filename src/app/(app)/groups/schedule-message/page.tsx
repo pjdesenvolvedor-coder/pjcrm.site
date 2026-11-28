@@ -110,6 +110,22 @@ interface SelectedGroupItem {
     name?: string;
 }
 
+function getMessageGroups(msg?: ScheduledMessage): SelectedGroupItem[] {
+    if (!msg) return [];
+    if (Array.isArray(msg.groups) && msg.groups.length > 0) {
+        return msg.groups
+            .filter(g => g?.jid?.trim())
+            .map(g => ({ jid: g.jid.trim(), name: g.name || undefined }));
+    }
+    const rawJid = (msg.jid || '').trim();
+    if (!rawJid) return [];
+    const parts = rawJid.split(/[\n,;]+/).map(s => s.trim()).filter(Boolean);
+    if (parts.length > 1) {
+        return parts.map(j => ({ jid: j }));
+    }
+    return [{ jid: rawJid, name: msg.groupName || undefined }];
+}
+
 function ScheduleMessageForm({ 
     onFinished, 
     initialMessage,
@@ -134,8 +150,8 @@ function ScheduleMessageForm({
     const [showGroupPicker, setShowGroupPicker] = useState(false);
     const [groupSearchQuery, setGroupSearchQuery] = useState('');
     const [selectedGroups, setSelectedGroups] = useState<SelectedGroupItem[]>(() => {
-        if (initialMessage?.jid) {
-            return [{ jid: initialMessage.jid, name: initialMessage.groupName || undefined }];
+        if (initialMessage) {
+            return getMessageGroups(initialMessage);
         }
         if (initialJid) {
             return [{ jid: initialJid }];
@@ -194,7 +210,7 @@ function ScheduleMessageForm({
                 supportNumber: initialMessage.supportNumber || '',
                 siteLink: initialMessage.siteLink || '',
             });
-            setSelectedGroups([{ jid: initialMessage.jid, name: initialMessage.groupName || undefined }]);
+            setSelectedGroups(getMessageGroups(initialMessage));
             setImagePreview(initialMessage.imageUrl || null);
 
             if (initialMessage.buttons && initialMessage.buttons.length > 0) {
@@ -510,117 +526,70 @@ function ScheduleMessageForm({
 
         try {
             const colRef = collection(firestore, 'users', targetUserId, 'scheduled_messages');
-            const existingSnap = await getDocs(colRef);
-            const existingPendingDocs = existingSnap.docs
-                .map(d => ({ id: d.id, ...(d.data() as Omit<ScheduledMessage, 'id'>) }))
-                .filter(d => d.status === 'Scheduled' || d.status === 'Sending');
+            const payload = {
+                userId: targetUserId,
+                jid: finalGroups.map(g => g.jid).join(', '),
+                groupName: finalGroups.length === 1
+                    ? (finalGroups[0].name || null)
+                    : finalGroups.map(g => g.name || g.jid).join(', '),
+                groups: finalGroups.map(g => ({ jid: g.jid, name: g.name || null })),
+                message: values.message,
+                sendAt: sendAtTimestamp,
+                repeatDaily: Boolean(values.repeatDaily),
+                status: 'Scheduled' as const,
+                imageUrl: finalImageUrl || null,
+                useBillingZap: Boolean(values.useBillingZap),
+                buttons: validButtons,
+                supportNumber: legacySupportNumber,
+                siteLink: legacySiteLink,
+                errorReason: null,
+                retryCount: 0,
+            };
 
             if (isEditMode && initialMessage) {
-                const [firstGroup, ...extraGroups] = finalGroups;
                 const docRef = doc(firestore, 'users', targetUserId, 'scheduled_messages', initialMessage.id);
-                await updateDoc(docRef, {
-                    jid: firstGroup.jid,
-                    groupName: firstGroup.name || null,
-                    message: values.message,
-                    sendAt: sendAtTimestamp,
-                    repeatDaily: Boolean(values.repeatDaily),
-                    status: 'Scheduled' as const,
-                    imageUrl: finalImageUrl || null,
-                    useBillingZap: Boolean(values.useBillingZap),
-                    buttons: validButtons,
-                    supportNumber: legacySupportNumber,
-                    siteLink: legacySiteLink,
-                    errorReason: null,
-                    retryCount: 0
-                });
-
-                // Se durante a edição o usuário adicionou mais grupos extras, cria ou atualiza sem duplicar
-                for (const grp of extraGroups) {
-                    const normGrpJid = grp.jid.trim().toLowerCase();
-                    const duplicateDoc = existingPendingDocs.find(d => {
-                        if (d.id === initialMessage.id) return false;
-                        const dJid = (d.jid || '').trim().toLowerCase();
-                        if (dJid !== normGrpJid) return false;
-                        const sameMessage = (d.message || '').trim() === normalizedMsgText;
-                        const dTime = d.sendAt?.toDate ? d.sendAt.toDate().getTime() : 0;
-                        const sameTime = Math.abs(dTime - date.getTime()) < 60000;
-                        return sameMessage || sameTime;
-                    });
-
-                    const payload = {
-                        userId: targetUserId,
-                        jid: grp.jid,
-                        groupName: grp.name || null,
-                        message: values.message,
-                        sendAt: sendAtTimestamp,
-                        repeatDaily: Boolean(values.repeatDaily),
-                        status: 'Scheduled' as const,
-                        imageUrl: finalImageUrl || null,
-                        useBillingZap: Boolean(values.useBillingZap),
-                        buttons: validButtons,
-                        supportNumber: legacySupportNumber,
-                        siteLink: legacySiteLink,
-                        errorReason: null,
-                        retryCount: 0,
-                    };
-
-                    if (duplicateDoc) {
-                        await updateDoc(doc(firestore, 'users', targetUserId, 'scheduled_messages', duplicateDoc.id), payload);
-                    } else {
-                        await addDoc(colRef, payload);
-                    }
-                }
+                await updateDoc(docRef, payload);
 
                 toast({
-                    title: extraGroups.length > 0 ? `Agendamento Atualizado + ${extraGroups.length} Grupo(s)!` : "Agendamento Atualizado!",
-                    description: "Os detalhes do agendamento foram salvos com sucesso (1 mensagem por grupo).",
+                    title: "Agendamento Atualizado!",
+                    description: finalGroups.length > 1
+                        ? `Agendamento atualizado com ${finalGroups.length} grupos juntos.`
+                        : "Os detalhes do agendamento foram salvos com sucesso.",
                 });
             } else {
-                let createdCount = 0;
-                let updatedCount = 0;
+                const existingSnap = await getDocs(colRef);
+                const existingPendingDocs = existingSnap.docs
+                    .map(d => ({ id: d.id, ...(d.data() as Omit<ScheduledMessage, 'id'>) }))
+                    .filter(d => d.status === 'Scheduled' || d.status === 'Sending');
 
-                for (const grp of finalGroups) {
-                    const normGrpJid = grp.jid.trim().toLowerCase();
-                    // Verifica se já existe agendamento pendente para este mesmo grupo com a mesma mensagem ou mesmo horário
-                    const duplicateDoc = existingPendingDocs.find(d => {
-                        const dJid = (d.jid || '').trim().toLowerCase();
-                        if (dJid !== normGrpJid) return false;
-                        const sameMessage = (d.message || '').trim() === normalizedMsgText;
-                        const dTime = d.sendAt?.toDate ? d.sendAt.toDate().getTime() : 0;
-                        const sameTime = Math.abs(dTime - date.getTime()) < 60000;
-                        return sameMessage || sameTime;
-                    });
+                const targetJidSig = finalGroups
+                    .map(g => g.jid.trim().toLowerCase())
+                    .sort()
+                    .join('|');
 
-                    const payload = {
-                        userId: targetUserId,
-                        jid: grp.jid,
-                        groupName: grp.name || null,
-                        message: values.message,
-                        sendAt: sendAtTimestamp,
-                        repeatDaily: Boolean(values.repeatDaily),
-                        status: 'Scheduled' as const,
-                        imageUrl: finalImageUrl || null,
-                        useBillingZap: Boolean(values.useBillingZap),
-                        buttons: validButtons,
-                        supportNumber: legacySupportNumber,
-                        siteLink: legacySiteLink,
-                        errorReason: null,
-                        retryCount: 0,
-                    };
+                // Só considera duplicata idêntica se tiver os mesmos grupos, a mesma mensagem E o mesmo horário
+                const duplicateDoc = existingPendingDocs.find(d => {
+                    const docJidSig = getMessageGroups(d as ScheduledMessage)
+                        .map(g => g.jid.trim().toLowerCase())
+                        .sort()
+                        .join('|');
+                    if (docJidSig !== targetJidSig) return false;
+                    const sameMessage = (d.message || '').trim() === normalizedMsgText;
+                    const dTime = d.sendAt?.toDate ? d.sendAt.toDate().getTime() : 0;
+                    const sameTime = Math.abs(dTime - date.getTime()) < 60000;
+                    return sameMessage && sameTime;
+                });
 
-                    if (duplicateDoc) {
-                        await updateDoc(doc(firestore, 'users', targetUserId, 'scheduled_messages', duplicateDoc.id), payload);
-                        updatedCount++;
-                    } else {
-                        await addDoc(colRef, payload);
-                        createdCount++;
-                    }
+                if (duplicateDoc) {
+                    await updateDoc(doc(firestore, 'users', targetUserId, 'scheduled_messages', duplicateDoc.id), payload);
+                } else {
+                    await addDoc(colRef, payload);
                 }
 
                 toast({
-                    title: finalGroups.length > 1 ? `${finalGroups.length} Grupos Agendados!` : "Mensagem Agendada!",
+                    title: finalGroups.length > 1 ? `Agendamento Criado (${finalGroups.length} grupos)!` : "Mensagem Agendada!",
                     description: finalGroups.length > 1
-                        ? `Programado 1 envio único para cada um dos ${finalGroups.length} grupos selecionados.`
+                        ? `Criado 1 agendamento único com os ${finalGroups.length} grupos juntos.`
                         : "Sua mensagem foi salva e será enviada no horário programado.",
                 });
             }
@@ -1248,22 +1217,41 @@ function ScheduleMessageContent() {
         const nowTs = Timestamp.now();
         await updateDoc(docRef, { status: 'Sending', claimedAt: nowTs });
 
-        const response = await fetch('/api/send-group-message', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                jid: msg.jid,
-                message: msg.message,
-                imageUrl: msg.imageUrl,
-                token: msgToken,
-                buttons: msg.buttons,
-                supportNumber: msg.supportNumber,
-                siteLink: msg.siteLink,
-                forceManual: true
-            })
-        });
+        const targetGroups = getMessageGroups(msg);
+        const errors: string[] = [];
 
-        if (response.ok) {
+        for (const grp of targetGroups) {
+            const response = await fetch('/api/send-group-message', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    jid: grp.jid,
+                    message: msg.message,
+                    imageUrl: msg.imageUrl,
+                    token: msgToken,
+                    buttons: msg.buttons,
+                    supportNumber: msg.supportNumber,
+                    siteLink: msg.siteLink,
+                    forceManual: true
+                })
+            });
+
+            if (!response.ok) {
+                let errorMsg = 'Erro desconhecido';
+                try {
+                    const errData = await response.json();
+                    errorMsg = errData.error || errData.details || response.statusText || `Status ${response.status}`;
+                } catch {
+                    try {
+                        const errText = await response.text();
+                        errorMsg = errText || `Status ${response.status}`;
+                    } catch {}
+                }
+                errors.push(`${grp.name || grp.jid}: ${errorMsg}`);
+            }
+        }
+
+        if (errors.length === 0) {
             const todayKey = new Date().toLocaleDateString('sv-SE', { timeZone: 'America/Sao_Paulo' });
             if (msg.repeatDaily) {
                 await updateDoc(docRef, {
@@ -1282,24 +1270,19 @@ function ScheduleMessageContent() {
                     lastSentDateKey: todayKey
                 });
             }
-            toast({ title: 'Mensagem Enviada!', description: 'A mensagem foi disparada com sucesso para o grupo via UazAPI.' });
+            toast({
+                title: 'Mensagem Enviada!',
+                description: targetGroups.length > 1
+                    ? `A mensagem foi disparada para todos os ${targetGroups.length} grupos via UazAPI.`
+                    : 'A mensagem foi disparada com sucesso para o grupo via UazAPI.'
+            });
         } else {
-            let errorMsg = 'Erro desconhecido';
-            try {
-                const errData = await response.json();
-                errorMsg = errData.error || errData.details || response.statusText || `Status ${response.status}`;
-            } catch {
-                try {
-                    const errText = await response.text();
-                    errorMsg = errText || `Status ${response.status}`;
-                } catch {}
-            }
-            
+            const combinedError = errors.join(' | ');
             await updateDoc(docRef, {
                 status: 'Error',
-                errorReason: errorMsg
+                errorReason: combinedError
             });
-            toast({ variant: 'destructive', title: 'Erro ao enviar agendamento', description: errorMsg });
+            toast({ variant: 'destructive', title: 'Erro ao enviar agendamento', description: combinedError });
         }
     } catch (err: any) {
         console.error("Error sending scheduled message now:", err);
@@ -1385,14 +1368,40 @@ function ScheduleMessageContent() {
                      {!isLoading && scheduledMessages?.map((msg) => (
                         <TableRow key={msg.id}>
                             <TableCell className="font-medium max-w-xs">
-                                {msg.groupName ? (
-                                    <div>
-                                        <div className="font-semibold truncate">{msg.groupName}</div>
-                                        <div className="text-[11px] font-mono text-muted-foreground truncate">{msg.jid}</div>
-                                    </div>
-                                ) : (
-                                    <span className="truncate block font-mono text-xs">{msg.jid}</span>
-                                )}
+                                {(() => {
+                                    const msgGroups = getMessageGroups(msg);
+                                    if (msgGroups.length > 1) {
+                                        return (
+                                            <div className="space-y-1">
+                                                <Badge variant="secondary" className="text-[10px] px-1.5 py-0">
+                                                    {msgGroups.length} grupos juntos
+                                                </Badge>
+                                                <div className="space-y-0.5 max-h-24 overflow-y-auto pr-1">
+                                                    {msgGroups.map((g, idx) => (
+                                                        <div key={`${g.jid}-${idx}`} className="text-xs leading-tight">
+                                                            {g.name ? (
+                                                                <>
+                                                                    <div className="font-semibold truncate">{g.name}</div>
+                                                                    <div className="text-[10px] font-mono text-muted-foreground truncate">{g.jid}</div>
+                                                                </>
+                                                            ) : (
+                                                                <div className="font-mono text-[11px] truncate">{g.jid}</div>
+                                                            )}
+                                                        </div>
+                                                    ))}
+                                                </div>
+                                            </div>
+                                        );
+                                    }
+                                    return msg.groupName ? (
+                                        <div>
+                                            <div className="font-semibold truncate">{msg.groupName}</div>
+                                            <div className="text-[11px] font-mono text-muted-foreground truncate">{msg.jid}</div>
+                                        </div>
+                                    ) : (
+                                        <span className="truncate block font-mono text-xs">{msg.jid}</span>
+                                    );
+                                })()}
                             </TableCell>
                             <TableCell className="max-w-xs">
                                 <div className="truncate font-medium">{msg.message}</div>

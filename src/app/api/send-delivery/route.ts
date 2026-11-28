@@ -98,15 +98,15 @@ export async function POST(request: Request) {
         id: i.value,
       }));
 
-      // Formatos aceitos por diferentes versões da UAZAPI /send/menu
+      // Mesmo formato usado em /api/send-group-message (type: 'button' + choices, sem imagem)
       const payloads: Array<{ name: string; payload: Record<string, unknown> }> = [
-        {
-          name: 'uazapi_v2_buttons_only',
-          payload: { number, text: finalMessage, buttons },
-        },
         {
           name: 'uazapi_type_button_choices',
           payload: { number, type: 'button', text: finalMessage, choices },
+        },
+        {
+          name: 'uazapi_type_button_choices_and_buttons',
+          payload: { number, type: 'button', text: finalMessage, choices, buttons },
         },
         {
           name: 'uazapi_type_button_buttons',

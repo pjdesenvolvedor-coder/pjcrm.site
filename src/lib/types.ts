@@ -279,11 +279,17 @@ export type ScheduledGroupButton = {
   value: string;
 };
 
+export type ScheduledGroupTarget = {
+  jid: string;
+  name?: string | null;
+};
+
 export type ScheduledMessage = {
   id: string;
   userId: string;
   jid: string;
   groupName?: string | null;
+  groups?: ScheduledGroupTarget[];
   message: string;
   imageUrl?: string | null;
   sendAt: Timestamp;
