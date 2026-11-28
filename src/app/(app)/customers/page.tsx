@@ -1610,7 +1610,7 @@ export default function CustomersPage() {
       });
 
       try {
-          const response = await fetch('/api/send-message', {
+          const response = await fetch('/api/send-delivery', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
