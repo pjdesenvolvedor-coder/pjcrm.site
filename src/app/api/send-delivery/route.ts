@@ -79,12 +79,13 @@ export async function POST(request: Request) {
 
     const cleanEmail = (email || '').trim();
     const cleanPassword = (password || '').trim();
+    const hasAccessViaCode = /acesso\s+via\s+c[oó]digo/i.test(finalMessage);
 
     const items: Array<{ label: string; value: string }> = [];
     if (isValidCredential(cleanEmail)) {
       items.push({ label: 'Copiar E-mail', value: cleanEmail });
     }
-    if (isValidCredential(cleanPassword)) {
+    if (!hasAccessViaCode && isValidCredential(cleanPassword)) {
       items.push({ label: 'Copiar Senha', value: cleanPassword });
     }
 

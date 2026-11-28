@@ -421,6 +421,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ use
                 .replace(/{status}/g, clientData.status);
 
             try {
+                const hasAccessViaCode = /acesso\s+via\s+c[oó]digo/i.test(formattedMessage);
                 // Usa a mesma função comprovada dos Flows para enviar com botões de cópia
                 await sendWhatsAppDeliveryCredentialsButtonsDirect({
                     serverUrl: 'https://travelflow.uazapi.com',
@@ -428,7 +429,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ use
                     recipient: clientData.phone,
                     text: formattedMessage,
                     email: rawEmail,
-                    password: rawPassword,
+                    password: hasAccessViaCode ? '' : rawPassword,
                 });
                 console.log('[webhook-receiver] Mensagem de entrega enviada via sendWhatsAppDeliveryCredentialsButtonsDirect');
             } catch (error) {
