@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { initializeApp, getApps, getApp } from 'firebase/app';
-import { getFirestore, collection, getDocs, getDoc, setDoc, updateDoc, doc, Timestamp, arrayUnion } from 'firebase/firestore';
+import { getFirestore, collection, getDocs, getDoc, setDoc, updateDoc, doc, Timestamp, arrayUnion, runTransaction } from 'firebase/firestore';
 import { firebaseConfig } from '@/firebase/config';
 import { format, addDays } from 'date-fns';
 import type { Client, Settings, UserProfile, ScheduledMessage, UpsellConfig, UpsellMenuConfig } from '@/lib/types';
@@ -11,6 +11,9 @@ export const maxDuration = 300;
 const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
 const db = getFirestore(app);
 const userLocks = new Map<string, number>();
+const activeUserRuns = new Set<string>();
+const CRON_MIN_INTERVAL_MS = 20000;
+const CRON_LEASE_MS = 180000;
 
 function normalizeOriginUrl(rawOrigin: string): string {
     const clean = (rawOrigin || 'https://www.pjcrm.site').trim().replace(/\/+$/, '');
@@ -99,32 +102,58 @@ export async function GET(request: Request) {
         for (const userDoc of usersSnapshot.docs) {
             const userId = userDoc.id;
 
-            // Trava em memoria: evita chamadas duplicadas em menos de 25s
+            // Trava em memória: impede execução concorrente no mesmo processo e respeita intervalo mínimo
             const nowMs = Date.now();
+            if (activeUserRuns.has(userId)) continue;
             const lastUserRun = userLocks.get(userId) || 0;
-            if (Math.abs(nowMs - lastUserRun) < 25000) continue;
+            if (Math.abs(nowMs - lastUserRun) < CRON_MIN_INTERVAL_MS) continue;
+            activeUserRuns.add(userId);
             userLocks.set(userId, nowMs);
 
             const userProfile = userDoc.data() as UserProfile;
-            if (userProfile.role !== 'Admin' && userProfile.subscriptionEndDate && userProfile.subscriptionEndDate.toDate() < now) continue;
-
-            // Trava distribuida leve via getDoc + setDoc (sem runTransaction para nunca travar por RESOURCE_EXHAUSTED)
-            const cronLockRef = doc(db, 'users', userId, 'locks', 'cron_lock');
-            let isUserLockAcquired = true;
-            try {
-                const lockSnap = await getDoc(cronLockRef);
-                const lastRunMs = lockSnap.exists() ? (lockSnap.data()?.lastRunMs || 0) : 0;
-                if (lastRunMs > 0 && Math.abs(nowMs - lastRunMs) < 25000) {
-                    isUserLockAcquired = false;
-                } else {
-                    await setDoc(cronLockRef, { lastRunMs: nowMs, updatedVia: 'cron' }, { merge: true });
-                }
-            } catch {
-                // Se falhar leitura/escrita do lock, segue com a trava em memória
-                isUserLockAcquired = true;
+            if (userProfile.role !== 'Admin' && userProfile.subscriptionEndDate && userProfile.subscriptionEndDate.toDate() < now) {
+                activeUserRuns.delete(userId);
+                continue;
             }
 
-            if (!isUserLockAcquired) continue;
+            // Trava distribuída atômica via runTransaction com lease para impedir sobreposição entre instâncias
+            const cronLockRef = doc(db, 'users', userId, 'locks', 'cron_lock');
+            const lockOwner = `${nowMs}_${Math.random().toString(36).slice(2, 10)}`;
+            let isUserLockAcquired = false;
+            try {
+                isUserLockAcquired = await runTransaction(db, async (tx) => {
+                    const lockSnap = await tx.get(cronLockRef);
+                    if (lockSnap.exists()) {
+                        const data = lockSnap.data() || {};
+                        const lastRunMs = Number(data.lastRunMs) || 0;
+                        const inProgress = Boolean(data.inProgress);
+                        const lockedUntil = Number(data.lockedUntil) || 0;
+                        if (inProgress && lockedUntil > nowMs) {
+                            return false;
+                        }
+                        if (lastRunMs > 0 && Math.abs(nowMs - lastRunMs) < CRON_MIN_INTERVAL_MS) {
+                            return false;
+                        }
+                    }
+                    tx.set(cronLockRef, {
+                        lastRunMs: nowMs,
+                        inProgress: true,
+                        lockedUntil: nowMs + CRON_LEASE_MS,
+                        lockOwner,
+                        updatedVia: 'cron',
+                    }, { merge: true });
+                    return true;
+                });
+            } catch {
+                isUserLockAcquired = false;
+            }
+
+            if (!isUserLockAcquired) {
+                activeUserRuns.delete(userId);
+                continue;
+            }
+
+            try {
 
             const specificConfig = await getDoc(doc(db, 'users', userId, 'settings', 'config'));
             if (!specificConfig.exists()) continue;
@@ -384,16 +413,18 @@ export async function GET(request: Request) {
 
                         let markedInDb = false;
                         try {
-                            const snap = await getDoc(clientDocRef);
-                            if (snap.exists()) {
+                            markedInDb = await runTransaction(db, async (tx) => {
+                                const snap = await tx.get(clientDocRef);
+                                if (!snap.exists()) return false;
                                 const d = snap.data();
                                 const e1 = Array.isArray(d?.sentUpsellIds) ? d.sentUpsellIds as string[] : [];
                                 const e2 = Array.isArray(d?.sentUpsell2Ids) ? d.sentUpsell2Ids as string[] : [];
-                                if (![...e1, ...e2].includes(ruleId)) {
-                                    await updateDoc(clientDocRef, { sentUpsellIds: Array.from(new Set([...e1, ruleId])) });
-                                    markedInDb = true;
+                                if ([...e1, ...e2].includes(ruleId)) {
+                                    return false;
                                 }
-                            }
+                                tx.update(clientDocRef, { sentUpsellIds: Array.from(new Set([...e1, ruleId])) });
+                                return true;
+                            });
                         } catch (e: any) {
                             console.error(`[upsell] Falha ao atualizar clientId=${client.id} ruleId=${ruleId}:`, e?.message);
                         }
@@ -469,15 +500,17 @@ export async function GET(request: Request) {
 
                         let markedMenu = false;
                         try {
-                            const snap = await getDoc(clientDocRef);
-                            if (snap.exists()) {
+                            markedMenu = await runTransaction(db, async (tx) => {
+                                const snap = await tx.get(clientDocRef);
+                                if (!snap.exists()) return false;
                                 const d = snap.data();
                                 const existing = Array.isArray(d?.sentUpsellMenuIds) ? d.sentUpsellMenuIds as string[] : [];
-                                if (!existing.includes(ruleId)) {
-                                    await updateDoc(clientDocRef, { sentUpsellMenuIds: Array.from(new Set([...existing, ruleId])) });
-                                    markedMenu = true;
+                                if (existing.includes(ruleId)) {
+                                    return false;
                                 }
-                            }
+                                tx.update(clientDocRef, { sentUpsellMenuIds: Array.from(new Set([...existing, ruleId])) });
+                                return true;
+                            });
                         } catch (e: any) {
                             console.error(`[upsell-menu] Falha ao atualizar clientId=${client.id} ruleId=${ruleId}:`, e?.message);
                         }
@@ -905,6 +938,17 @@ export async function GET(request: Request) {
                         }
                     }
                 }
+            }
+            } finally {
+                activeUserRuns.delete(userId);
+                try {
+                    await runTransaction(db, async (tx) => {
+                        const lockSnap = await tx.get(cronLockRef);
+                        if (lockSnap.exists() && lockSnap.data()?.lockOwner === lockOwner) {
+                            tx.set(cronLockRef, { inProgress: false, finishedAt: Date.now() }, { merge: true });
+                        }
+                    });
+                } catch {}
             }
         } // User loop ends
 

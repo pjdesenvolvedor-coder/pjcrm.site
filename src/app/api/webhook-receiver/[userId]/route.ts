@@ -3,6 +3,7 @@ import { initializeApp, getApps, getApp } from 'firebase/app';
 import { getFirestore, collection, addDoc, getDoc, doc, serverTimestamp, Timestamp } from 'firebase/firestore';
 import { firebaseConfig } from '@/firebase/config';
 import { format } from 'date-fns';
+import { buildDeliveryCopyButtons } from '@/lib/delivery-buttons';
 
 export const dynamic = 'force-dynamic';
 
@@ -417,19 +418,52 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ use
 
             try {
                 const formattedPhoneNumber = clientData.phone.replace(/\D/g, '');
-
-                await fetch('https://travelflow.uazapi.com/send/text', {
-                    method: 'POST',
-                    headers: { 
-                        'Content-Type': 'application/json',
-                        'token': settings.webhookToken,
-                        'apikey': settings.webhookToken,
-                    },
-                    body: JSON.stringify({ 
-                        text: formattedMessage, 
-                        number: formattedPhoneNumber,
-                    }),
+                const copyButtons = buildDeliveryCopyButtons({
+                    email: clientData.email,
+                    password: clientData.password,
+                    template: deliveryMessageTemplate,
+                    formattedMessage,
+                    deliveryMethod,
                 });
+
+                let sentWithButtons = false;
+                if (copyButtons.length > 0) {
+                    const menuRes = await fetch('https://travelflow.uazapi.com/send/menu', {
+                        method: 'POST',
+                        headers: {
+                            'Content-Type': 'application/json',
+                            'token': settings.webhookToken,
+                            'apikey': settings.webhookToken,
+                        },
+                        body: JSON.stringify({
+                            number: formattedPhoneNumber,
+                            type: 'button',
+                            text: formattedMessage,
+                            choices: copyButtons.map((b) => `${b.label}|copy:${b.value}`),
+                            buttons: copyButtons.map((b) => ({
+                                type: 'COPY',
+                                text: b.label,
+                                id: b.value,
+                            })),
+                        }),
+                    });
+                    sentWithButtons = menuRes.ok;
+                }
+
+                if (!sentWithButtons) {
+                    await fetch('https://travelflow.uazapi.com/send/text', {
+                        method: 'POST',
+                        headers: { 
+                            'Content-Type': 'application/json',
+                            'token': settings.webhookToken,
+                            'apikey': settings.webhookToken,
+                        },
+                        body: JSON.stringify({ 
+                            text: formattedMessage, 
+                            number: formattedPhoneNumber,
+                        }),
+                    });
+                }
                 console.log('Mensagem de credenciais do produto enviada com sucesso via UAZAPI');
             } catch (error) {
                 console.error("Falha ao enviar mensagem de credenciais do produto via UAZAPI:", error);

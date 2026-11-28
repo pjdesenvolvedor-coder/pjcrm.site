@@ -9,6 +9,7 @@ import { useForm, useFieldArray } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
 import { collection, Timestamp, doc, query, orderBy, serverTimestamp, addDoc } from 'firebase/firestore';
+import { buildDeliveryCopyButtons } from '@/lib/delivery-buttons';
 
 import { PageHeader } from '@/components/page-header';
 import { Button, buttonVariants } from '@/components/ui/button';
@@ -514,11 +515,24 @@ function ClientForm({ initialData, onFinished }: { initialData?: Partial<Client>
                     .replace(/{valor}/g, trimmedAmountPaid || '0,00')
                     .replace(/{status}/g, newStatus);
 
+                const copyButtons = buildDeliveryCopyButtons({
+                    email: emailList,
+                    password: trimmedPassword,
+                    template: deliveryMessageTemplate,
+                    formattedMessage,
+                    deliveryMethod,
+                });
+
                 try {
                     await fetch('/api/send-message', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ message: formattedMessage, phoneNumber: trimmedPhone, token }),
+                        body: JSON.stringify({
+                            message: formattedMessage,
+                            phoneNumber: trimmedPhone,
+                            token,
+                            copyButtons,
+                        }),
                     });
                     console.log('Mensagem de entrega do produto enviada com sucesso');
                 } catch (err) {
@@ -1586,11 +1600,24 @@ export default function CustomersPage() {
           .replace(/{valor}/g, client.amountPaid || '0,00')
           .replace(/{status}/g, client.status);
 
+      const copyButtons = buildDeliveryCopyButtons({
+          email: client.email,
+          password: client.password,
+          template: messageTemplate,
+          formattedMessage,
+          deliveryMethod,
+      });
+
       try {
           const response = await fetch('/api/send-message', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ message: formattedMessage, phoneNumber: client.phone, token: settings.webhookToken }),
+              body: JSON.stringify({
+                  message: formattedMessage,
+                  phoneNumber: client.phone,
+                  token: settings.webhookToken,
+                  copyButtons,
+              }),
           });
 
           if (!response.ok) throw new Error('Falha no envio');
