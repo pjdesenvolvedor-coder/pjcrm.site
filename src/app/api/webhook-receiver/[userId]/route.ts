@@ -3,7 +3,7 @@ import { initializeApp, getApps, getApp } from 'firebase/app';
 import { getFirestore, collection, addDoc, getDoc, doc, serverTimestamp, Timestamp } from 'firebase/firestore';
 import { firebaseConfig } from '@/firebase/config';
 import { format } from 'date-fns';
-import { buildDeliveryCopyButtons } from '@/lib/delivery-buttons';
+import { sendWhatsAppDeliveryCredentialsButtonsDirect } from '@/lib/flow-product-delivery';
 
 export const dynamic = 'force-dynamic';
 
@@ -403,11 +403,15 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ use
         const deliveryMessageTemplate = customTemplate || defaultTemplate;
 
         if (isDeliveryActive && deliveryMessageTemplate && settings.webhookToken) {
+            // Email e senha crus para geração correta dos botões de cópia
+            const rawEmail = (clientData.email || []).join(', ');
+            const rawPassword = deliveryMethod === 'credentials' ? (clientData.password || '') : '';
+
             let formattedMessage = deliveryMessageTemplate
                 .replace(/{cliente}/g, clientData.name)
                 .replace(/{telefone}/g, clientData.phone)
-                .replace(/{email}/g, (clientData.email || []).join(', '))
-                .replace(/{senha}/g, clientData.password || 'N/A')
+                .replace(/{email}/g, rawEmail || 'N/A')
+                .replace(/{senha}/g, rawPassword || 'ACESSO VIA CODIGO')
                 .replace(/{tela}/g, clientData.screen || 'N/A')
                 .replace(/{pin_tela}/g, clientData.pinScreen || 'N/A')
                 .replace(/{link}/g, clientData.accessLink || 'N/A')
@@ -417,59 +421,18 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ use
                 .replace(/{status}/g, clientData.status);
 
             try {
-                const formattedPhoneNumber = clientData.phone.replace(/\D/g, '');
-                const copyButtons = buildDeliveryCopyButtons({
-                    email: clientData.email,
-                    password: clientData.password,
-                    template: deliveryMessageTemplate,
-                    formattedMessage,
-                    deliveryMethod,
+                // Usa a mesma função comprovada dos Flows para enviar com botões de cópia
+                await sendWhatsAppDeliveryCredentialsButtonsDirect({
+                    serverUrl: 'https://travelflow.uazapi.com',
+                    instanceToken: settings.webhookToken,
+                    recipient: clientData.phone,
+                    text: formattedMessage,
+                    email: rawEmail,
+                    password: rawPassword,
                 });
-
-                let sentWithButtons = false;
-                if (copyButtons.length > 0) {
-                    // Mesmo formato do send-group-message: só choices, sem campo "buttons"
-                    const choices = copyButtons.map((b) => `${b.label}|copy:${b.value}`);
-                    const menuRes = await fetch('https://travelflow.uazapi.com/send/menu', {
-                        method: 'POST',
-                        headers: {
-                            'Content-Type': 'application/json',
-                            'Accept': 'application/json',
-                            'token': settings.webhookToken,
-                            'apikey': settings.webhookToken,
-                        },
-                        body: JSON.stringify({
-                            number: formattedPhoneNumber,
-                            type: 'button',
-                            text: formattedMessage,
-                            choices,
-                        }),
-                    });
-                    if (menuRes.ok) {
-                        sentWithButtons = true;
-                    } else {
-                        const menuErr = await menuRes.text().catch(() => '');
-                        console.warn(`[webhook-receiver] /send/menu retornou ${menuRes.status}: ${menuErr} → fallback texto`);
-                    }
-                }
-
-                if (!sentWithButtons) {
-                    await fetch('https://travelflow.uazapi.com/send/text', {
-                        method: 'POST',
-                        headers: { 
-                            'Content-Type': 'application/json',
-                            'token': settings.webhookToken,
-                            'apikey': settings.webhookToken,
-                        },
-                        body: JSON.stringify({ 
-                            text: formattedMessage, 
-                            number: formattedPhoneNumber,
-                        }),
-                    });
-                }
-                console.log('Mensagem de credenciais do produto enviada com sucesso via UAZAPI');
+                console.log('[webhook-receiver] Mensagem de entrega enviada via sendWhatsAppDeliveryCredentialsButtonsDirect');
             } catch (error) {
-                console.error("Falha ao enviar mensagem de credenciais do produto via UAZAPI:", error);
+                console.error('[webhook-receiver] Falha ao enviar mensagem de entrega:', error);
             }
         }
 

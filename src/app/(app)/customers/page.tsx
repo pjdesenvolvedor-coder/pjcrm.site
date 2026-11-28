@@ -502,11 +502,15 @@ function ClientForm({ initialData, onFinished }: { initialData?: Partial<Client>
             const deliveryMessageTemplate = customTemplate || defaultTemplate;
 
             if (isDeliveryActive && deliveryMessageTemplate && token) {
+                // Não aplica "N/A" na senha — passa o valor real para a API montar os botões corretamente
+                const rawEmail = emailList.join(', ');
+                const rawPassword = (deliveryMethod === 'credentials' && !values.clientType) ? trimmedPassword : '';
+
                 let formattedMessage = deliveryMessageTemplate
                     .replace(/{cliente}/g, trimmedName)
                     .replace(/{telefone}/g, trimmedPhone)
-                    .replace(/{email}/g, emailList.join(', '))
-                    .replace(/{senha}/g, trimmedPassword || 'N/A')
+                    .replace(/{email}/g, rawEmail || 'N/A')
+                    .replace(/{senha}/g, rawPassword || 'ACESSO VIA CODIGO')
                     .replace(/{tela}/g, trimmedScreen || 'N/A')
                     .replace(/{pin_tela}/g, trimmedPinScreen || 'N/A')
                     .replace(/{link}/g, trimmedAccessLink || 'N/A')
@@ -514,14 +518,6 @@ function ClientForm({ initialData, onFinished }: { initialData?: Partial<Client>
                     .replace(/{vencimento}/g, dueDateTimestamp ? format(dueDateTimestamp.toDate(), 'dd/MM/yyyy') : 'N/A')
                     .replace(/{valor}/g, trimmedAmountPaid || '0,00')
                     .replace(/{status}/g, newStatus);
-
-                const copyButtons = buildDeliveryCopyButtons({
-                    email: emailList,
-                    password: trimmedPassword,
-                    template: deliveryMessageTemplate,
-                    formattedMessage,
-                    deliveryMethod,
-                });
 
                 try {
                     const deliveryRes = await fetch('/api/send-delivery', {
@@ -531,11 +527,12 @@ function ClientForm({ initialData, onFinished }: { initialData?: Partial<Client>
                             message: formattedMessage,
                             phoneNumber: trimmedPhone,
                             token,
-                            copyButtons,
+                            email: rawEmail,
+                            password: rawPassword,
                         }),
                     });
                     const deliveryData = await deliveryRes.json().catch(() => ({}));
-                    console.log('Mensagem de entrega enviada:', deliveryData);
+                    console.log('[send-delivery] resposta:', deliveryData);
                 } catch (err) {
                     console.error('Erro ao enviar mensagem de entrega:', err);
                 }
@@ -1588,11 +1585,15 @@ export default function CustomersPage() {
           return;
       }
 
+      // Passa email e senha crus — a API /send-delivery decide se gera botões
+      const rawEmail = Array.isArray(client.email) ? client.email.join(', ') : (client.email || '');
+      const rawPassword = deliveryMethod === 'credentials' ? (client.password || '') : '';
+
       let formattedMessage = messageTemplate
           .replace(/{cliente}/g, client.name)
           .replace(/{telefone}/g, client.phone)
-          .replace(/{email}/g, Array.isArray(client.email) ? client.email.join(', ') : (client.email || 'N/A'))
-          .replace(/{senha}/g, client.password || 'N/A')
+          .replace(/{email}/g, rawEmail || 'N/A')
+          .replace(/{senha}/g, rawPassword || 'ACESSO VIA CODIGO')
           .replace(/{tela}/g, client.screen || 'N/A')
           .replace(/{pin_tela}/g, client.pinScreen || 'N/A')
           .replace(/{link}/g, client.accessLink || 'N/A')
@@ -1600,14 +1601,6 @@ export default function CustomersPage() {
           .replace(/{vencimento}/g, safeFormatDate(client.dueDate, 'dd/MM/yyyy', 'N/A'))
           .replace(/{valor}/g, client.amountPaid || '0,00')
           .replace(/{status}/g, client.status);
-
-      const copyButtons = buildDeliveryCopyButtons({
-          email: client.email,
-          password: client.password,
-          template: messageTemplate,
-          formattedMessage,
-          deliveryMethod,
-      });
 
       try {
           const response = await fetch('/api/send-delivery', {
@@ -1617,7 +1610,8 @@ export default function CustomersPage() {
                   message: formattedMessage,
                   phoneNumber: client.phone,
                   token: settings.webhookToken,
-                  copyButtons,
+                  email: rawEmail,
+                  password: rawPassword,
               }),
           });
 
